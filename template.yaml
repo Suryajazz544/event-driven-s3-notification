@@ -1,0 +1,168 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: "Event-Driven S3 Object Processing architecture with EC2 S3 access, Lambda triggers, and SNS email notifications."
+
+Parameters:
+  InstanceType:
+    Type: String
+    Default: t2.micro
+    Description: EC2 instance type.
+
+  LatestAmiId:
+    Type: 'AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>'
+    Default: '/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-6.1-x86_64'
+    Description: Automatically fetches the latest region-supported Amazon Linux 2023 AMI.
+
+  NotificationEmail:
+    Type: String
+    Default: 'suryaprakashmulugu@gmail.com'
+    Description: Email address that will receive the SNS notification alerts.
+
+Resources:
+  # ==========================================
+  # 1. IAM Roles & Instance Profile (EC2)
+  # ==========================================
+  EC2S3Role:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'EC2S3Role-${AWS::StackName}'
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonS3FullAccess
+
+  EC2InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      InstanceProfileName: !Sub 'EC2S3InstanceProfile-${AWS::StackName}'
+      Roles:
+        - !Ref EC2S3Role
+
+  # ==========================================
+  # 2. EC2 Instance
+  # ==========================================
+  EC2Instance:
+    Type: AWS::EC2::Instance
+    Properties:
+      InstanceType: !Ref InstanceType
+      ImageId: !Ref LatestAmiId
+      IamInstanceProfile: !Ref EC2InstanceProfile
+      Tags:
+        - Key: Name
+          Value: !Sub 'S3-Access-Server-${AWS::StackName}'
+
+  # ==========================================
+  # 3. SNS Notification Topic
+  # ==========================================
+  SNSTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub 'S3UploadNotification-${AWS::StackName}'
+
+  EmailSubscription:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref SNSTopic
+      Protocol: email
+      Endpoint: !Ref NotificationEmail
+
+  # ==========================================
+  # 4. Lambda Function & IAM Execution Role
+  # ==========================================
+  LambdaExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'LambdaS3SNSRole-${AWS::StackName}'
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: PublishToSNS
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - sns:Publish
+                Resource: !Ref SNSTopic
+
+  S3UploadLambda:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub 'S3UploadProcessor-${AWS::StackName}'
+      Runtime: python3.12
+      Handler: index.lambda_handler
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Timeout: 30
+      Environment:
+        Variables:
+          SNS_TOPIC_ARN: !Ref SNSTopic
+      Code:
+        ZipFile: |
+          import json
+          import os
+          import boto3
+
+          sns = boto3.client('sns')
+
+          def lambda_handler(event, context):
+              bucket = event['Records'][0]['s3']['bucket']['name']
+              file = event['Records'][0]['s3']['object']['key']
+
+              message = f"A new file has been uploaded.\n\nBucket: {bucket}\nFile: {file}"
+
+              sns.publish(
+                  TopicArn=os.environ['SNS_TOPIC_ARN'],
+                  Subject="New S3 Object Uploaded",
+                  Message=message
+              )
+
+              return {
+                  "statusCode": 200,
+                  "body": json.dumps("Notification Sent Successfully")
+              }
+
+  LambdaInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref S3UploadLambda
+      Principal: s3.amazonaws.com
+      SourceArn: !GetAtt S3Bucket.Arn
+
+  # ==========================================
+  # 5. S3 Bucket with notification hook
+  # ==========================================
+  S3Bucket:
+    Type: AWS::S3::Bucket
+    DependsOn: LambdaInvokePermission
+    Properties:
+      # S3 bucket names must be globally unique. Using AWS Account ID avoids name collision.
+      BucketName: !Sub 's3-notification-bucket-${AWS::AccountId}-${AWS::Region}'
+      NotificationConfiguration:
+        LambdaConfigurations:
+          - Event: s3:ObjectCreated:*
+            Function: !GetAtt S3UploadLambda.Arn
+
+Outputs:
+  BucketName:
+    Description: "The globally unique name of the S3 Bucket created."
+    Value: !Ref S3Bucket
+
+  SNSTopicArn:
+    Description: "ARN of the SNS notification topic."
+    Value: !Ref SNSTopic
+
+  LambdaFunctionName:
+    Description: "Name of the processing Lambda function."
+    Value: !Ref S3UploadLambda
